@@ -1,0 +1,41 @@
+#!/bin/bash
+# Copyright 2026 Ariel Weisberg
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Fetches the embedding model that search by meaning runs, into a folder of its own name under the
+# folder given, checks every file against the checksum written here, and prints where the model is.
+# The model is Snowflake's snowflake-arctic-embed-l (Apache 2.0), at one fixed revision: 1.3 GB.
+# To use another plain BERT model, change NAME, REVISION and the checksums together, and the three
+# embed settings to suit it (docker/ytsum.properties, scripts/run-dev).
+set -euo pipefail
+[ $# -eq 1 ] || { echo "usage: scripts/fetch-model <folder>" >&2; exit 2; }
+NAME=Snowflake/snowflake-arctic-embed-l
+REVISION=d8fb21ca8d905d2832ee8b96c894d3298964346b
+FILES="
+config.json        e2e01fe381e2a939eaed23dd37bdedeedfad37b034fd83c42916923f74b25a79
+vocab.txt          07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+model.safetensors  46e36bf399c152c51818e1d0423bfe628d79fc9536dbf9d4fcc93078827d6c99
+"
+sum() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+dir="$1/${NAME#*/}"
+mkdir -p "$dir"
+echo "$FILES" | while read -r file want; do
+  [ -n "$file" ] || continue
+  if [ ! -f "$dir/$file" ] || [ "$(sum "$dir/$file")" != "$want" ]; then
+    curl -fsSL --retry 3 -o "$dir/$file.part" "https://huggingface.co/$NAME/resolve/$REVISION/$file"
+    [ "$(sum "$dir/$file.part")" = "$want" ] || { echo "fetch-model: $file is not the file expected" >&2; exit 1; }
+    mv "$dir/$file.part" "$dir/$file"
+  fi
+done
+echo "$dir"

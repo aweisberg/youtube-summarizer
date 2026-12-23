@@ -1,0 +1,50 @@
+#!/bin/bash
+# Copyright 2026 Ariel Weisberg
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Runs the summarizer on this machine for development: https://localhost:8444/
+# Makes a throwaway authority, server certificate and client certificate under target/dev (never committed),
+# and uses the yt-dlp and claude programs of the person running it. The embedding model is fetched once
+# into the user's cache folder.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# The shell's own JAVA_HOME is not relied on: it is often set to something older.
+export JAVA_HOME="$(/usr/libexec/java_home -v 25)"
+dev="$PWD/target/dev"
+
+[ -f target/ytsum.jar ] && [ -z "$(find src pom.xml -newer target/ytsum.jar -print -quit)" ] \
+    || ./mvnw -q -DskipTests package
+if [ ! -f "$dev/pki/clients/dev.p12" ]; then
+  rm -rf "$dev/pki" "$dev/tls"
+  scripts/pki ca "$dev/pki" > /dev/null
+  scripts/pki server "$dev/pki" "$dev/tls" localhost 127.0.0.1 ::1 > /dev/null
+  scripts/pki client "$dev/pki" dev > /dev/null
+fi
+model="$(scripts/fetch-model "${XDG_CACHE_HOME:-$HOME/.cache}/ytsum/models")"
+cat > "$dev/ytsum.properties" <<END
+port = ${PORT:-8444}
+data = $dev/data
+tls.keystore = $dev/tls/server.p12
+tls.keystore_password_file = $dev/tls/server.pass
+tls.ca = $dev/tls/ca.pem
+ytdlp = $(command -v yt-dlp)
+claude = $(command -v claude)
+path = $(dirname "$(command -v yt-dlp)"):/usr/bin:/bin
+embed.model = $model
+embed.query_prefix = Represent this sentence for searching relevant passages:
+embed.least_likeness = 0.25
+END
+echo "client certificate: $dev/pki/clients/dev.p12  password: $(cat "$dev/pki/clients/dev.pass")"
+exec "$JAVA_HOME/bin/java" --add-modules jdk.incubator.vector -XX:+UseSerialGC -Xmx1g \
+  -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -jar target/ytsum.jar "$dev/ytsum.properties"

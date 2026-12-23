@@ -1,0 +1,95 @@
+#!/bin/bash
+# Copyright 2026 Ariel Weisberg
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Certificates for the summarizer, made with the JDK's keytool. Nothing here belongs in the repository.
+#
+#   scripts/pki ca <pki-dir>
+#       A new private authority: <pki-dir>/ca.p12 (its key; keep it off the machine that serves),
+#       ca.pass (the password of ca.p12) and ca.pem (its certificate, which is public).
+#   scripts/pki server <pki-dir> <out-dir> <name-or-address>...
+#       A server certificate for those DNS names and IP addresses, signed by the authority:
+#       <out-dir>/server.p12, server.pass and a copy of ca.pem. This is all the server needs.
+#   scripts/pki client <pki-dir> <name>
+#       A client certificate to install on a device: <pki-dir>/clients/<name>.p12 and <name>.pass.
+#
+# An authority made elsewhere works too, as long as <pki-dir> holds ca.p12, ca.pass and ca.pem.
+# CA_ALIAS names the authority's entry in ca.p12 when it is not "ca".
+set -euo pipefail
+
+# The shell's own JAVA_HOME is not relied on: it is often set to something older.
+jdk="$(/usr/libexec/java_home -v 25 2>/dev/null || true)"
+keytool="${jdk:+$jdk/bin/}keytool"
+alias_of_ca="${CA_ALIAS:-ca}"
+umask 077
+
+die() { echo "pki: $*" >&2; exit 1; }
+password() { od -An -tx1 -N20 /dev/urandom | tr -d ' \n'; }
+need_ca() { for f in ca.p12 ca.pass ca.pem; do [ -f "$1/$f" ] || die "$1/$f is missing"; done; }
+
+# sign <pki-dir> <work-dir> <alias> <subject> <days> <extension>...   leaves <work-dir>/<alias>.p12 and .pass
+sign() {
+  local pki=$1 work=$2 name=$3 subject=$4 days=$5; shift 5
+  local ext=(); for e in "$@"; do ext+=(-ext "$e"); done
+  password > "$work/$name.pass"
+  "$keytool" -genkeypair -alias "$name" -keyalg EC -groupname secp256r1 -dname "$subject" -validity "$days" \
+      -keystore "$work/$name.p12" -storetype PKCS12 -storepass:file "$work/$name.pass"
+  "$keytool" -certreq -alias "$name" -keystore "$work/$name.p12" -storepass:file "$work/$name.pass" \
+      -file "$work/$name.csr"
+  "$keytool" -gencert -alias "$alias_of_ca" -keystore "$pki/ca.p12" -storepass:file "$pki/ca.pass" \
+      -infile "$work/$name.csr" -outfile "$work/$name.pem" -rfc -validity "$days" -sigalg SHA256withECDSA \
+      "${ext[@]}"
+  cat "$work/$name.pem" "$pki/ca.pem" > "$work/$name.chain.pem"
+  "$keytool" -importcert -alias "$name" -file "$work/$name.chain.pem" -noprompt \
+      -keystore "$work/$name.p12" -storepass:file "$work/$name.pass" > /dev/null 2>&1
+  rm -f "$work/$name.csr" "$work/$name.pem" "$work/$name.chain.pem"
+}
+
+case "${1:-}" in
+  ca)
+    [ $# -eq 2 ] || die "usage: pki ca <pki-dir>"
+    pki=$2; mkdir -p "$pki"
+    [ ! -e "$pki/ca.p12" ] || die "$pki/ca.p12 exists already"
+    password > "$pki/ca.pass"
+    "$keytool" -genkeypair -alias ca -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA \
+        -dname "CN=Video summaries private CA" -validity 36500 \
+        -ext bc:c=ca:true,pathlen:0 -ext ku:c=keyCertSign,cRLSign \
+        -keystore "$pki/ca.p12" -storetype PKCS12 -storepass:file "$pki/ca.pass"
+    "$keytool" -exportcert -alias ca -rfc -keystore "$pki/ca.p12" -storepass:file "$pki/ca.pass" \
+        -file "$pki/ca.pem"
+    echo "made $pki/ca.p12, ca.pass, ca.pem"
+    ;;
+  server)
+    [ $# -ge 4 ] || die "usage: pki server <pki-dir> <out-dir> <name-or-address>..."
+    pki=$2; out=$3; shift 3; need_ca "$pki"; mkdir -p "$out"
+    san=""
+    for name in "$@"; do
+      if [[ "$name" =~ ^[0-9.]+$ || "$name" == *:* ]]; then san+="${san:+,}ip:$name"; else san+="${san:+,}dns:$name"; fi
+    done
+    # The authority and the clients' certificates run a hundred years. A server's cannot: Apple's
+    # platforms refuse a TLS server certificate that runs longer than 825 days, whoever signed it.
+    sign "$pki" "$out" server "CN=$1" 825 "san=$san" "eku=serverAuth" "ku:c=digitalSignature"
+    cp "$pki/ca.pem" "$out/ca.pem"
+    echo "made $out/server.p12, server.pass, ca.pem for: $*"
+    ;;
+  client)
+    [ $# -eq 3 ] || die "usage: pki client <pki-dir> <name>"
+    pki=$2; name=$3; need_ca "$pki"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "a client name is letters, digits, dot, dash, underscore"
+    mkdir -p "$pki/clients"
+    sign "$pki" "$pki/clients" "$name" "CN=$name" 36500 "eku=clientAuth" "ku:c=digitalSignature"
+    echo "made $pki/clients/$name.p12 (password in $name.pass)"
+    ;;
+  *) die "usage: pki ca|server|client ... (see the top of this file)" ;;
+esac

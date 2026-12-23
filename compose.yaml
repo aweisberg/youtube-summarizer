@@ -1,0 +1,41 @@
+# Copyright 2026 Ariel Weisberg
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The standard way to run the summarizer: docker compose up -d
+#
+# YTSUM_HOME (default ~/ytsum) holds the only two folders the container sees of the machine it runs on:
+#   data/      everything kept: videos with their captions, and summaries
+#   secrets/   read-only: server.p12, server.pass, ca.pem (from scripts/pki server)
+# The Claude login is not among them: scripts/claude-runner holds it, outside the container.
+# YTSUM_HEAP (default 1g) is the memory Java may use for the embedding model and the library.
+services:
+  ytsum:
+    build: .
+    image: ytsum
+    restart: unless-stopped
+    ports:
+      - "8444:8444"
+      # Where scripts/claude-runner, on this machine, connects to be asked for summaries. It is published
+      # on the loopback only, so nothing else on the network can pose as the runner.
+      - "127.0.0.1:8445:8445"
+    cap_add:
+      - NET_ADMIN   # for the entrypoint's firewall only; the summarizer itself runs with no capabilities
+    environment:
+      YTSUM_HEAP: ${YTSUM_HEAP:-1g}   # the Java heap; raise it when a large library runs out
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ${YTSUM_HOME:-${HOME}/ytsum}/data:/data
+      - ${YTSUM_HOME:-${HOME}/ytsum}/secrets:/secrets:ro
